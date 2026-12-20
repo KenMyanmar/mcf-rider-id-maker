@@ -1,37 +1,57 @@
-# Add rider flow — Event Registrations
+# Add rider drawer — stricter checks, guardian consent, UCI ID
 
-Staff and organizers can add a rider after public registration closed. Insert uses the logged-in session (RLS allows it); the database sets `entry_source='staff'`, `added_by`, `status='registered'`, `bib_no=null`, and generates `reference_no` — none of those are sent. No database changes. No test rider on kbz-mtb-2026.
+Improves the existing Add rider drawer on sayagyi.org. No database changes, no new columns, no edits to existing registrations, results or consent records. No rider is added by me during the build.
 
 ## What you'll see
 
-- **"Add rider" button** beside Export Excel, visible to anyone managing the event. Opens a full-height drawer on desktop, full-screen sheet on phones.
-- **Form, three short sections, bilingual labels:**
-  - Rider: full name, phone, NRC number, father's name, date of birth (day/month/year selects like the public form), address.
-  - Race: class, team/club, jersey size.
-  - Safety: blood type, emergency contact name and phone, note, plus a required waiver checkbox ("Rider accepts the waiver / စည်းမျဉ်းသဘောတူညီမှု").
-  - Same required fields and validation as the public form (identical zod rules to Edit rider).
-- **Live checks while typing:**
-  - Age/class: exact age ("45y 0m on race day") via the existing age-class helper; on mismatch an amber warning with the suggested class and a one-tap "Use 46–60" button that switches the class. Warning only.
-  - Duplicates: phone (last 8 digits) or NRC matching a non-cancelled rider in this race shows that rider's name, reference and status with "Open existing" and "Add anyway".
-  - Jersey: each size shows numbers left; a size at 0 is disabled. Left = `events.shirt_stock[size]` minus riders in this race with that size and status paid or confirmed. Read live, never hard-coded.
-  - Class: shows the bib blocks and numbers left (existing two-block helper). If 0, an amber note appears before saving (warning, not a block — the database assigns bibs later).
-- **Save:** one primary "Add rider" button, disabled while saving. On success: close the form, toast "Rider added · KBZMTB26-2026-XXXXXX" with an "Add another" action, and open that rider's detail where payment proof, NRC photos, Paid and bib issue already work.
-- **Errors, bilingual, nothing retyped:** a sold-out size ("No L jerseys left. Choose another size."), permission denied, and network failure all keep the typed form data.
-- **Traceability:** staff-added rows get a small "Added by staff" tag in the table; the detail shows "Added by {name} on {date}" (name resolved from `mcf_card_staff` / `event_organizers` display names, like uploader names). Excel gains "Entry source" and "Added by" columns; a filter chip "Added by staff: N" (non-cancelled, whole race).
-- **Capacity panel:** stays visible when over cap — the Paid + Confirmed line reads "456 / 450 · 6 over cap" in amber.
+**UCI ID (new field, optional)**
+- 11 digits exactly, kept as text so leading zeros survive. Empty is allowed.
+- Same UCI ID already in this race (any non-cancelled rider): red block with "Open existing registration". No "Add anyway", and the Add button stays disabled.
+- Same UCI ID found in another race: a green "Known rider" line with "Use these details" to fill name, date of birth and NRC from that earlier entry. The UCI ID is reused as typed; the app never creates or changes a UCI ID.
+
+**Duplicate warnings, in this order**
+1. UCI ID — hard block (above).
+2. NRC — "Needs review" warning.
+3. Same name and date of birth — warning. Names are compared ignoring capitals, extra spaces and punctuation.
+4. Phone (last 8 digits) — softer note: "Phone also used by …; family members may share a number."
+
+For 2–4, "Add anyway" stays disabled until a reason is typed. On save the note becomes the staff note followed by a new line "Duplicate override: [reason]"; anything already typed in the note is kept. Who added the rider and when come from the existing added-by and created fields.
+
+**Riders under 18 on race day**
+- A Guardian section appears: name, relationship, phone (all required) and its own tick box for guardian consent, separate from the waiver tick.
+- Both times are stamped by the server at save, each only when its own box is ticked. The browser never sends a time.
+- Riders 18 and over see no guardian section and nothing guardian-related is saved.
+
+**Permission**
+- Before inserting, the server confirms the signed-in person is active MCF staff or an active organizer of that exact race. Otherwise: "You are not allowed to add riders to this event", and nothing is saved. There is no fallback to public registration.
+
+**Deadline and bib ranges**
+- A line at the top of the drawer shows the race's own registration state ("Public registration closed on 17 Dec 2026"), read from the event. Staff and organizers can still add riders after it.
+- Bib ranges work for both styles of race setup (`bib_from`/`bib_to` and `bib_start`/`bib_end`, plus the second block), in the drawer, the capacity panel, bib issue and the Excel export.
 
 ## Technical details
 
-- **Types** (`db-types.ts`, type-only): `EventRow` gains `shirt_stock?: Record<string, number> | null`; `EventRegistrationRow` gains `entry_source?: string | null` and `added_by?: string | null`.
-- **Server fns** (`src/lib/events.functions.ts`, all under `requireStaffOrOrganizer`, session client only — no service role):
-  - `addEventRegistration({slug, ...fields, waiverAccepted})` — zod rules identical to `updateRegistrationInfo` (name 2–120, phone digits/+/-, dob real past date, division in `events.divisions`, shirt size in `events.shirt_sizes`, blood type from the nine values or empty). Refuses when the chosen size has 0 left (computed from `shirt_stock` minus paid/confirmed riders) with a clear bilingual error. Inserts exactly the allowed columns plus `event_id` and, when the checkbox is ticked, `waiver_accepted_at = now()`; never sends `entry_source`, `added_by`, `status`, `bib_no`, `reference_no`. Returns the fresh row.
-  - `findEventDuplicates({slug, phone, nrc})` — non-cancelled rows in the race where the last 8 phone digits match or NRC matches; returns reference, name, status, id.
-  - `listEventRegistrations` — selects add `entry_source`, `added_by`, and `shirt_stock` on the event; summary loop adds paid/confirmed counts per shirt size (for stock) and `staffAddedIds` (whole race, non-cancelled).
-  - Added-by names resolved through the existing uploader-name lookup, extended to cover `added_by`.
-- **UI:** new `src/components/mcf/events/AddRiderDrawer.tsx` plus a small `src/lib/shirt-stock.ts` helper (`sizeLeft(stock, size, paidConfirmedCounts)`, floored at 0) with vitest tests, including a size at 0 and an over-subscribed size. Duplicate-phone normalisation (last 8 digits) lives in the same test file. RegistrationTable.tsx gains the Add rider button, the staff tag in the Name column, the "Added by staff" chip, the detail "Added by" line, the two Excel columns, and the amber over-cap capacity line. Column count grows accordingly.
-- **DB columns I could not read from here:** `entry_source`, `added_by`, `events.shirt_stock` are taken from your confirmation. If any name differs, the first insert call will show a clear Postgres error — tell me and I'll adjust.
+- `src/lib/bib-blocks.ts`: `bibBlocks` reads `bib_start ?? bib_from` and `bib_end ?? bib_to`; `EventDivision` gains optional `bib_from`, `bib_to`. Confirmed on live data: mcf-december-cycling-2026 uses `bib_from`/`bib_to`; kbz-mtb-2026 uses `bib_start`/`bib_end` and `bib_start_2`/`bib_end_2`.
+- New `src/lib/duplicates.ts` (pure): `normaliseName` (NFC, lower-case, strip punctuation, collapse spaces), `isValidUci` (`/^\d{11}$/`), `classifyDuplicate(candidate, row)` returning `uci | nrc | name_dob | phone`, `appendOverrideNote(note, reason)`. Existing phone/NRC helpers reused.
+- `findEventDuplicates`: input gains `uci_id`, `full_name`, `dob`; selects add `uci_id, dob`; returns each match with its kind, sorted by priority. Separate query for the same `uci_id` in other events (session client, RLS decides visibility) returning name, dob, nrc, event name.
+- `addEventRegistration`:
+  - Authorisation first: `context.access.kind === 'staff'` (already verified active) or `context.access.eventIds.includes(ev.id)`; identity comes only from the verified session token. `app_private` is not reachable through the public API and stays private; the existing trigger calling `app_private.can_manage_event(auth.uid(), NEW.event_id)` remains the final authority, and its rejection is mapped to the same clear error.
+  - Re-runs the duplicate check server-side: a same-event UCI match always rejects; any other match rejects unless a non-empty `overrideReason` (trimmed, max 300) is supplied.
+  - Under 18 (completed years on `events.date`, via the existing age helper) requires `guardian_name`, `guardian_relationship`, `guardian_phone` and `guardianConsent === true`; then sets `guardian_consent_at = now` and `guardian_consent_version`. `waiver_accepted_at` set only when the waiver is ticked.
+  - Payload adds `uci_id` and the guardian columns; still never sends `entry_source`, `added_by`, `status`, `bib_no`, `reference_no`.
+- Event select adds `registration_open, registration_deadline, registration_closes_at` (all three exist on `events`; December has `registration_deadline = 2026-12-17`).
+- Types: `EventRegistrationRow` gains `uci_id`, `guardian_name`, `guardian_relationship`, `guardian_phone`, `guardian_consent_at`, `guardian_consent_version`. Detail drawer and Excel export show UCI ID and guardian fields.
 
-## Testing and what is not verified live
+## Tests (vitest, run and reported before publishing)
 
-- Typecheck, build, and the vitest suite (age rule, bib blocks, new shirt-stock/duplicate helpers) must pass.
-- Nothing is inserted on kbz-mtb-2026: the insert path, duplicate matching and stock math are verified against validation and unit tests only. The first real add should be a rider you choose; I'll report exactly what was and wasn't exercised.
+- UCI: 11 digits pass; 10, 12, letters fail; "00012345678" keeps its zeros.
+- Duplicate priority: UCI beats NRC beats name+DOB beats phone; name match ignores case and spacing; same name with different DOB is not a match.
+- Override: empty or blank reason refused; note "abc" + reason "twin brother" gives "abc\nDuplicate override: twin brother"; empty note gives just the override line.
+- Guardian: 17y 11m on race day requires all four; 18 on race day requires none.
+- Bib blocks: `bib_from`/`bib_to` class gives the right capacity and range text; mixed and second-block classes unchanged.
+- Existing 30 tests still pass; typecheck and build clean.
+
+## Two items I still need from you
+
+1. **Guardian consent version.** I cannot read existing registrations from here, so I do not know the value the public site saves. Until you give it, the build keeps it in one named constant and I will not publish; the first step of the build is to set it from your answer.
+2. **Acceptance test with Win Yar.** No January selection event is published today (only NC26, World BMX Day, KBZ MTB and MCF December are). Unless you say otherwise I will add no rider myself: I'll deliver a step-by-step checklist for Win Yar (sign in, open the January race, blocked UCI duplicate, override with reason, under-18 guardian path, organizer of another race refused) and record each outcome you report before anything is published.
