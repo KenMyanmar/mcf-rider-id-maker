@@ -4,7 +4,9 @@ import { toast } from "sonner";
 import { AlertTriangle, X } from "lucide-react";
 import { addEventRegistration, findEventDuplicates } from "@/lib/events.functions";
 import { BLOOD_TYPES, type EventRegistrationRow, type EventRow } from "@/lib/db-types";
-import { checkAgeClass, formatAge } from "@/lib/age-class";
+import { checkDivisionAge, formatAge } from "@/lib/age-class";
+import { isHardBlock, isValidUci, type DuplicateKind } from "@/lib/duplicates";
+import { guardianConsentVersion, isMinorOnRaceDay } from "@/lib/guardian-consent";
 import { classBibUsage, formatBibRange } from "@/lib/bib-blocks";
 import { sizeLeft } from "@/lib/shirt-stock";
 import { Button } from "@/components/ui/button";
@@ -17,11 +19,40 @@ type Dup = {
   full_name: string | null;
   phone: string | null;
   status: string;
+  kind: DuplicateKind;
 };
+
+type Known = { full_name: string | null; dob: string | null; nrc: string | null; event_name: string | null };
+
+const KIND_LABEL: Record<DuplicateKind, string> = {
+  uci: "Same UCI ID",
+  nrc: "Same NRC — needs review",
+  name_dob: "Same name and date of birth",
+  phone: "Same phone — family members may share a number",
+};
+
+function fmtDate(d: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(d);
+  const mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return m ? `${Number(m[3])} ${mon[Number(m[2]) - 1] ?? ""} ${m[1]}` : d;
+}
+
+/** The event's own public-registration state, for the notice at the top. */
+function registrationNotice(event: EventRow): string | null {
+  const closes = event.registration_closes_at ?? event.registration_deadline ?? null;
+  const passed = closes ? new Date(closes.length === 10 ? `${closes}T23:59:59` : closes) < new Date() : false;
+  if (event.registration_open === false || passed) {
+    return closes
+      ? `Public registration closed on ${fmtDate(closes)}. Staff and organizers can still add riders.`
+      : "Public registration is closed. Staff and organizers can still add riders.";
+  }
+  return closes ? `Public registration is open until ${fmtDate(closes)}.` : null;
+}
 
 type Form = {
   full_name: string;
   phone: string;
+  uci_id: string;
   nrc: string;
   father_name: string;
   dobDay: string;
@@ -36,12 +67,18 @@ type Form = {
   emergency_contact_phone: string;
   note: string;
   waiver: boolean;
+  guardian_name: string;
+  guardian_relationship: string;
+  guardian_phone: string;
+  guardianConsent: boolean;
+  overrideReason: string;
 };
 
 function emptyForm(): Form {
   return {
     full_name: "",
     phone: "",
+    uci_id: "",
     nrc: "",
     father_name: "",
     dobDay: "",
@@ -56,6 +93,11 @@ function emptyForm(): Form {
     emergency_contact_phone: "",
     note: "",
     waiver: false,
+    guardian_name: "",
+    guardian_relationship: "",
+    guardian_phone: "",
+    guardianConsent: false,
+    overrideReason: "",
   };
 }
 
@@ -82,6 +124,7 @@ export function AddRiderDrawer({
   const findDups = useServerFn(findEventDuplicates);
   const [f, setF] = useState<Form>(emptyForm);
   const [dups, setDups] = useState<Dup[]>([]);
+  const [known, setKnown] = useState<Known | null>(null);
   const [dupConfirmed, setDupConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -89,6 +132,7 @@ export function AddRiderDrawer({
     if (open) {
       setF(emptyForm());
       setDups([]);
+      setKnown(null);
       setDupConfirmed(false);
       setBusy(false);
     }
@@ -96,9 +140,13 @@ export function AddRiderDrawer({
 
   function set<K extends keyof Form>(k: K, v: Form[K]) {
     setF((p) => ({ ...p, [k]: v }));
-    if (k === "phone" || k === "nrc") {
+    if (
+      k === "phone" || k === "nrc" || k === "uci_id" || k === "full_name" ||
+      k === "dobDay" || k === "dobMonth" || k === "dobYear"
+    ) {
       setDups([]);
       setDupConfirmed(false);
+      if (k === "uci_id") setKnown(null);
     }
   }
 
@@ -112,8 +160,8 @@ export function AddRiderDrawer({
   const hasStock = !!event.shirt_stock;
 
   const ageChk = useMemo(
-    () => checkAgeClass(f.division || null, dob, event.date),
-    [f.division, dob, event.date],
+    () => checkDivisionAge(divisions.find((d) => d.id === f.division), f.division || null, dob, event.date),
+    [divisions, f.division, dob, event.date],
   );
   const ageText = useMemo(() => formatAge(dob, event.date), [dob, event.date]);
   const suggested = useMemo(
@@ -127,26 +175,86 @@ export function AddRiderDrawer({
     [chosenDiv, usedBibs],
   );
 
-  // Live duplicate check (debounced) on phone / NRC.
+  const uci = f.uci_id.trim();
+  const uciInvalid = uci.length > 0 && !isValidUci(uci);
+  const minor = isMinorOnRaceDay(dob, event.date);
+  const consentVersion = guardianConsentVersion(event);
+  const hardDup = dups.find((d) => isHardBlock(d.kind));
+  const softDups = dups.filter((d) => !isHardBlock(d.kind));
+  const notice = registrationNotice(event);
+
+  // Live duplicate check (debounced) on UCI ID, NRC, name + DOB and phone.
   useEffect(() => {
     if (!open) return;
     const phone = f.phone.trim();
     const nrc = f.nrc.trim();
-    if (phone.replace(/\D/g, "").length < 8 && !nrc) return;
+    const name = f.full_name.trim();
+    const uciOk = isValidUci(f.uci_id.trim()) ? f.uci_id.trim() : "";
+    const nameDob = name.length >= 2 && !!dob;
+    if (phone.replace(/\D/g, "").length < 8 && !nrc && !uciOk && !nameDob) return;
+    let stale = false;
     const t = setTimeout(() => {
-      void findDups({ data: { slug: event.slug, phone: phone || undefined, nrc: nrc || undefined } })
-        .then((rows) => setDups((rows ?? []) as Dup[]))
+      void findDups({
+        data: {
+          slug: event.slug,
+          ...(phone ? { phone } : {}),
+          ...(nrc ? { nrc } : {}),
+          ...(uciOk ? { uci_id: uciOk } : {}),
+          ...(nameDob && dob ? { full_name: name, dob } : {}),
+        },
+      })
+        .then((res) => {
+          if (stale) return;
+          setDups((res?.matches ?? []) as Dup[]);
+          setKnown((res?.known ?? null) as Known | null);
+        })
         .catch(() => undefined);
     }, 400);
-    return () => clearTimeout(t);
+    return () => {
+      stale = true;
+      clearTimeout(t);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [f.phone, f.nrc, open, event.slug]);
+  }, [f.phone, f.nrc, f.uci_id, f.full_name, dob, open, event.slug]);
+
+  function useKnown() {
+    if (!known) return;
+    const m = known.dob ? /^(\d{4})-(\d{2})-(\d{2})/.exec(known.dob) : null;
+    setF((p) => ({
+      ...p,
+      full_name: known.full_name ?? p.full_name,
+      nrc: known.nrc ?? p.nrc,
+      ...(m ? { dobYear: String(Number(m[1])), dobMonth: String(Number(m[2])), dobDay: String(Number(m[3])) } : {}),
+    }));
+  }
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (dups.length > 0 && !dupConfirmed) {
-      toast.error("Possible duplicate — choose \"Open existing\" or \"Add anyway\" below.");
+    if (uciInvalid) {
+      toast.error("UCI ID must be exactly 11 digits.");
       return;
+    }
+    if (hardDup) {
+      toast.error("This UCI ID is already registered in this event. Open the existing registration.");
+      return;
+    }
+    if (softDups.length > 0 && (!dupConfirmed || !f.overrideReason.trim())) {
+      toast.error("Possible duplicate — open the existing rider, or give a reason and choose \"Add anyway\".");
+      return;
+    }
+    if (minor) {
+      if (!consentVersion) {
+        toast.error("Guardian consent wording is not set up for this event yet, so a rider under 18 cannot be added.");
+        return;
+      }
+      if (!f.guardian_name.trim() || !f.guardian_relationship.trim() || !f.guardian_phone.trim()) {
+        toast.error("Rider is under 18 on race day — guardian name, relationship and phone are required.");
+        return;
+      }
+      if (!f.guardianConsent) {
+        toast.error("Please confirm the guardian has given consent.");
+        return;
+      }
     }
     if (!f.waiver) {
       toast.error("Please confirm the rider has read and signed the waiver.");
@@ -159,6 +267,7 @@ export function AddRiderDrawer({
           slug: event.slug,
           full_name: f.full_name,
           phone: f.phone,
+          uci_id: uci || null,
           nrc: f.nrc || null,
           father_name: f.father_name || null,
           dob,
@@ -171,6 +280,15 @@ export function AddRiderDrawer({
           emergency_contact_phone: f.emergency_contact_phone || null,
           shirt_size: f.shirt_size || null,
           waiverAccepted: f.waiver,
+          ...(minor
+            ? {
+                guardian_name: f.guardian_name,
+                guardian_relationship: f.guardian_relationship,
+                guardian_phone: f.guardian_phone,
+                guardianConsent: f.guardianConsent,
+              }
+            : {}),
+          ...(softDups.length > 0 ? { overrideReason: f.overrideReason } : {}),
         },
       })) as EventRegistrationRow;
       const ref = row.reference_no ?? "";
@@ -210,6 +328,12 @@ export function AddRiderDrawer({
           </Button>
         </div>
 
+        {notice ? (
+          <p className="mt-3 rounded-md border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs text-neutral-700">
+            {notice}
+          </p>
+        ) : null}
+
         <form onSubmit={(e) => void submit(e)} className="mt-4 space-y-5">
           <section className="space-y-3">
             <h3 className="text-xs font-semibold uppercase tracking-wide text-neutral-500">
@@ -235,6 +359,19 @@ export function AddRiderDrawer({
                   onChange={(e) => set("phone", e.target.value)}
                   className="font-mono"
                 />
+              </Field>
+              <Field label="UCI ID (11 digits, optional)">
+                <Input
+                  inputMode="numeric"
+                  maxLength={11}
+                  value={f.uci_id}
+                  onChange={(e) => set("uci_id", e.target.value.replace(/\D/g, ""))}
+                  className="font-mono"
+                  aria-invalid={uciInvalid}
+                />
+                {uciInvalid ? (
+                  <p className="text-xs text-red-600">UCI ID must be exactly 11 digits ({uci.length} entered).</p>
+                ) : null}
               </Field>
               <Field label="NRC number / မှတ်ပုံတင်">
                 <Input value={f.nrc} onChange={(e) => set("nrc", e.target.value)} className="font-mono" />
@@ -284,6 +421,40 @@ export function AddRiderDrawer({
             </div>
           </section>
 
+          {hardDup ? (
+            <div role="alert" className="rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-900 space-y-2">
+              <div className="font-semibold">
+                This UCI ID is already registered in this event / ဤ UCI ID ဖြင့် စာရင်းသွင်းပြီးဖြစ်သည်
+              </div>
+              <div className="font-mono text-xs">
+                {hardDup.reference_no ?? "—"} · {hardDup.full_name ?? "—"} · {hardDup.status}
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  onOpenChange(false);
+                  onOpenExisting(hardDup.id);
+                }}
+              >
+                Open existing registration
+              </Button>
+            </div>
+          ) : known ? (
+            <div className="rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-900 space-y-2">
+              <div className="font-semibold">Known rider / သိရှိပြီးသား ပြိုင်ပွဲဝင်</div>
+              <div className="text-xs">
+                {known.full_name ?? "—"}
+                {known.dob ? ` · ${fmtDate(known.dob)}` : ""}
+                {known.event_name ? ` · ${known.event_name}` : ""}
+              </div>
+              <Button type="button" size="sm" variant="outline" onClick={useKnown}>
+                Use these details
+              </Button>
+            </div>
+          ) : null}
+
           <section className="space-y-3">
             <h3 className="text-xs font-semibold uppercase tracking-wide text-neutral-500">
               Race / ပြိုင်ပွဲ
@@ -319,24 +490,21 @@ export function AddRiderDrawer({
               ) : null}
             </div>
 
-            {ageChk.mismatch && suggested ? (
+            {ageChk.mismatch ? (
               <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 space-y-1">
                 <div className="flex items-center gap-1.5 font-medium">
                   <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
-                  Age {ageText ?? "—"} on race day. Class chosen: {chosenDiv?.en ?? f.division}. Suggested:{" "}
-                  {suggested.en ?? suggested.id}.
+                  Age {ageText ?? "—"} on race day. Class chosen: {chosenDiv?.en ?? f.division}.
+                  {suggested ? ` Suggested: ${suggested.en ?? suggested.id}.` : " Date of birth is outside this class."}
                 </div>
                 <div className="text-xs text-amber-800">
                   Warning only / သတိပေးချက်သာ — check the NRC photo when it arrives.
                 </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => set("division", suggested.id)}
-                >
-                  Use {suggested.en ?? suggested.id}
-                </Button>
+                {suggested ? (
+                  <Button type="button" size="sm" variant="outline" onClick={() => set("division", suggested.id)}>
+                    Use {suggested.en ?? suggested.id}
+                  </Button>
+                ) : null}
               </div>
             ) : null}
 
@@ -347,6 +515,61 @@ export function AddRiderDrawer({
               </p>
             ) : null}
           </section>
+
+          {minor ? (
+            <section className="space-y-3">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-neutral-500">
+                Guardian / အုပ်ထိန်းသူ — rider is under 18 on race day
+              </h3>
+              {!consentVersion ? (
+                <p role="alert" className="rounded-md border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900">
+                  Guardian consent wording is not set up for this event yet, so a rider under 18 cannot be added.
+                </p>
+              ) : null}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <Field label="Guardian name * / အုပ်ထိန်းသူအမည်">
+                  <Input
+                    required
+                    maxLength={120}
+                    value={f.guardian_name}
+                    onChange={(e) => set("guardian_name", e.target.value)}
+                  />
+                </Field>
+                <Field label="Relationship * / တော်စပ်ပုံ">
+                  <Input
+                    required
+                    maxLength={60}
+                    value={f.guardian_relationship}
+                    onChange={(e) => set("guardian_relationship", e.target.value)}
+                  />
+                </Field>
+                <Field label="Guardian phone * / အုပ်ထိန်းသူ ဖုန်း">
+                  <Input
+                    required
+                    pattern="[0-9+\- ]{5,30}"
+                    inputMode="tel"
+                    value={f.guardian_phone}
+                    onChange={(e) => set("guardian_phone", e.target.value)}
+                    className="font-mono"
+                  />
+                </Field>
+              </div>
+              <label className="flex items-start gap-2 rounded-lg border border-neutral-200 p-3 text-sm">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={f.guardianConsent}
+                  onChange={(e) => set("guardianConsent", e.target.checked)}
+                />
+                <span>
+                  Guardian has given consent for this rider to take part / အုပ်ထိန်းသူက ပါဝင်ယှဉ်ပြိုင်ခွင့် သဘောတူပြီးဖြစ်သည်
+                  <span className="block text-xs text-neutral-500">
+                    Separate from the waiver below. Keep the signed consent paper with the organizer.
+                  </span>
+                </span>
+              </label>
+            </section>
+          ) : null}
 
           <section className="space-y-3">
             <h3 className="text-xs font-semibold uppercase tracking-wide text-neutral-500">
@@ -400,16 +623,19 @@ export function AddRiderDrawer({
             </label>
           </section>
 
-          {dups.length > 0 ? (
+          {softDups.length > 0 ? (
             <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 space-y-2">
               <div className="font-semibold">
-                Possible duplicate{dups.length > 1 ? "s" : ""} in this race / ထပ်နေနိုင်သည်:
+                Possible duplicate{softDups.length > 1 ? "s" : ""} in this race / ထပ်နေနိုင်သည်:
               </div>
-              <ul className="space-y-1">
-                {dups.map((d) => (
-                  <li key={d.id} className="flex flex-wrap items-center gap-2 font-mono text-xs">
+              <ul className="space-y-2">
+                {softDups.map((d) => (
+                  <li key={d.id} className="flex flex-wrap items-center gap-2 text-xs">
                     <span>
-                      {d.reference_no ?? "—"} · {d.full_name ?? "—"} · {d.status}
+                      <span className="font-medium">{KIND_LABEL[d.kind]}</span>
+                      <span className="block font-mono">
+                        {d.reference_no ?? "—"} · {d.full_name ?? "—"} · {d.status}
+                      </span>
                     </span>
                     <Button
                       type="button"
@@ -425,12 +651,31 @@ export function AddRiderDrawer({
                   </li>
                 ))}
               </ul>
+              <Field label="Reason for adding anyway * / ထပ်ထည့်ရသည့် အကြောင်းရင်း">
+                <Input
+                  maxLength={300}
+                  value={f.overrideReason}
+                  onChange={(e) => {
+                    set("overrideReason", e.target.value);
+                    if (!e.target.value.trim()) setDupConfirmed(false);
+                  }}
+                  placeholder="e.g. brother of the existing rider, shares a phone"
+                />
+              </Field>
               {!dupConfirmed ? (
-                <Button type="button" size="sm" variant="secondary" onClick={() => setDupConfirmed(true)}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  disabled={!f.overrideReason.trim()}
+                  onClick={() => setDupConfirmed(true)}
+                >
                   Add anyway / ထပ်ထည့်ရန်
                 </Button>
               ) : (
-                <p className="text-xs">Confirmed — saving will add a new rider.</p>
+                <p className="text-xs">
+                  Confirmed — the reason is saved in the rider's note as "Duplicate override: …".
+                </p>
               )}
             </div>
           ) : null}
@@ -439,7 +684,7 @@ export function AddRiderDrawer({
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
               Cancel
             </Button>
-            <Button type="submit" disabled={busy}>
+            <Button type="submit" disabled={busy || !!hardDup || uciInvalid}>
               {busy ? "Adding…" : "Add rider / ထည့်ရန်"}
             </Button>
           </div>

@@ -19,7 +19,7 @@ import { STATUS_ORDER, statusLabel, statusBadgeClass } from "./status";
 import { EditRegistrationDialog } from "./EditRegistrationDialog";
 import { AddRiderDrawer } from "./AddRiderDrawer";
 import { Download, Search, Eye, X, AlertTriangle, UserPlus } from "lucide-react";
-import { checkAgeClass, formatAge } from "@/lib/age-class";
+import { checkDivisionAge, formatAge } from "@/lib/age-class";
 
 function findDivision(event: EventRow | null, id: string | null): EventDivision | undefined {
   if (!id) return undefined;
@@ -317,6 +317,7 @@ export function RegistrationTable({ slug, isAdmin }: { slug: string; isAdmin: bo
       Name: r.full_name ?? "",
       Phone: r.phone ?? "",
       Address: r.address ?? "",
+      "UCI ID": r.uci_id ?? "",
       Division: divisionEn(event, r.division),
       "Division (MM)": divisionMm(event, r.division),
 
@@ -337,6 +338,10 @@ export function RegistrationTable({ slug, isAdmin }: { slug: string; isAdmin: bo
         r.entry_source === "staff"
           ? (r.added_by && addedByNames[r.added_by]) || "staff"
           : "",
+      "Guardian name": r.guardian_name ?? "",
+      "Guardian relationship": r.guardian_relationship ?? "",
+      "Guardian phone": r.guardian_phone ?? "",
+      "Guardian consent at": r.guardian_consent_at ?? "",
       DOB: r.dob ?? "",
       "Age on race day": formatAge(r.dob ?? null, event?.date ?? null) ?? "",
       "Age check": ageCheck(event, r).mismatch
@@ -604,11 +609,15 @@ export function RegistrationTable({ slug, isAdmin }: { slug: string; isAdmin: bo
                           {detail.emergency_contact_phone}
                         </a>
                       ) : null],
+                      ["UCI ID", detail.uci_id ?? null],
                       ["NRC number", detail.nrc ?? null],
                       ["Father's name", detail.father_name ?? null],
                       ["Date of birth", detail.dob ? `${formatDob(detail.dob)}${formatAge(detail.dob, event?.date ?? null) ? ` · ${formatAge(detail.dob, event?.date ?? null)} on race day` : ""}` : null],
                       ["Address", detail.address ?? null],
                       ["Note", detail.note ?? null],
+                      ["Guardian", detail.guardian_name ? `${detail.guardian_name}${detail.guardian_relationship ? ` (${detail.guardian_relationship})` : ""}` : null],
+                      ["Guardian phone", detail.guardian_phone ?? null],
+                      ["Guardian consent", detail.guardian_consent_at ? `${new Date(detail.guardian_consent_at).toLocaleString()}${detail.guardian_consent_version ? ` · ${detail.guardian_consent_version}` : ""}` : null],
                       ["Waiver accepted", detail.waiver_accepted_at ? new Date(detail.waiver_accepted_at).toLocaleString() : null],
                       ["Added", detail.entry_source === "staff" ? `Staff${detail.added_by && addedByNames[detail.added_by] ? ` — ${addedByNames[detail.added_by]}` : ""}` : null],
                       ["Created", detail.created_at ? new Date(detail.created_at).toLocaleString() : null],
@@ -901,7 +910,12 @@ function formatDob(d: string): string {
 }
 
 function ageCheck(event: EventRow | null, r: { division: string | null; dob?: string | null }) {
-  return checkAgeClass(r.division, r.dob ?? null, event?.date ?? null);
+  return checkDivisionAge(
+    (event?.divisions ?? []).find((d) => d.id === r.division),
+    r.division,
+    r.dob ?? null,
+    event?.date ?? null,
+  );
 }
 
 const MM_DIGITS = "၀၁၂၃၄၅၆၇၈၉";

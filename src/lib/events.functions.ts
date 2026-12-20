@@ -1,7 +1,17 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { checkAgeClass } from "@/lib/age-class";
-import { nrcMatches, phonesMatch, sizeLeft } from "@/lib/shirt-stock";
+import { checkDivisionAge } from "@/lib/age-class";
+import {
+  appendOverrideNote,
+  classifyDuplicate,
+  DUPLICATE_PRIORITY,
+  isHardBlock,
+  isValidUci,
+  type DuplicateFields,
+  type DuplicateKind,
+} from "@/lib/duplicates";
+import { guardianConsentVersion, isMinorOnRaceDay, missingGuardianFields } from "@/lib/guardian-consent";
+import { sizeLeft } from "@/lib/shirt-stock";
 import { requireStaffOrOrganizer } from "@/integrations/supabase/auth-middleware";
 import type {
   EventRow,
@@ -19,7 +29,7 @@ export const listMyEvents = createServerFn({ method: "POST" })
   .handler(async ({ context }) => {
     let query = context.supabase
       .from("events")
-      .select("id, slug, name_en, name_mm, date, divisions, shirt_sizes, shirt_stock, max_participants, published")
+      .select("id, slug, name_en, name_mm, date, divisions, shirt_sizes, shirt_stock, max_participants, published, registration_open, registration_deadline, registration_closes_at")
       .eq("published", true)
       .order("date", { ascending: false });
 
@@ -65,7 +75,7 @@ const ListRegsInput = z.object({
 });
 
 const REG_COLS =
-  "id, event_id, reference_no, full_name, phone, division, team_club, status, bib_no, status_note, payment_proof_path, payment_proof_uploaded_by, created_at, status_updated_at, blood_type, dob, address, nrc_photo_path, nrc_photo_back_path, info_updated_at, shirt_size, emergency_contact_name, emergency_contact_phone, entry_source, added_by";
+  "id, event_id, reference_no, full_name, phone, division, team_club, status, bib_no, status_note, payment_proof_path, payment_proof_uploaded_by, created_at, status_updated_at, blood_type, dob, address, nrc_photo_path, nrc_photo_back_path, info_updated_at, shirt_size, emergency_contact_name, emergency_contact_phone, entry_source, added_by, uci_id, guardian_name, guardian_relationship, guardian_phone, guardian_consent_at";
 const PAGE = 1000;
 
 export const listEventRegistrations = createServerFn({ method: "POST" })
@@ -74,7 +84,7 @@ export const listEventRegistrations = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { data: ev, error: evErr } = await context.supabase
       .from("events")
-      .select("id, slug, name_en, name_mm, date, divisions, shirt_sizes, shirt_stock, max_participants, published")
+      .select("id, slug, name_en, name_mm, date, divisions, shirt_sizes, shirt_stock, max_participants, published, registration_open, registration_deadline, registration_closes_at")
       .eq("slug", data.slug)
       .eq("published", true)
       .maybeSingle();
@@ -155,7 +165,11 @@ export const listEventRegistrations = createServerFn({ method: "POST" })
       if (r.bib_no != null && r.division && r.status !== "cancelled") {
         bibsByDivision[r.division] = (bibsByDivision[r.division] ?? 0) + 1;
       }
-      if (r.status !== "cancelled" && checkAgeClass(r.division, r.dob, event.date).mismatch) ageMismatchIds.push(r.id);
+      if (
+        r.status !== "cancelled" &&
+        checkDivisionAge((event.divisions ?? []).find((d) => d.id === r.division), r.division, r.dob, event.date).mismatch
+      )
+        ageMismatchIds.push(r.id);
       if (r.status !== "cancelled" && r.entry_source === "staff") staffAddedIds.push(r.id);
       if (r.status === "paid" && r.bib_no == null) pendingBib.push({ id: r.id, full_name: r.full_name });
     }
@@ -392,13 +406,88 @@ export const updateRegistrationInfo = createServerFn({ method: "POST" })
     return row as unknown as EventRegistrationRow;
   });
 
+const BI_NOT_ALLOWED =
+  "You are not allowed to add riders to this event / ဤပြိုင်ပွဲတွင် ပြိုင်ပွဲဝင် ထည့်ခွင့် မရှိပါ";
+
+/**
+ * Same rule as the database's app_private.can_manage_event(uid, ev): active
+ * MCF staff, or an active organizer of this exact event. `access` comes from
+ * the verified session token (requireStaffOrOrganizer), never from the browser.
+ */
+function canManageEvent(access: { kind: "staff" | "organizer"; eventIds: string[] }, eventId: string): boolean {
+  return access.kind === "staff" || access.eventIds.includes(eventId);
+}
+
+type DupRow = {
+  id: string;
+  reference_no: string | null;
+  full_name: string | null;
+  phone: string | null;
+  nrc: string | null;
+  uci_id: string | null;
+  dob: string | null;
+  status: string;
+};
+export type DuplicateMatch = Pick<DupRow, "id" | "reference_no" | "full_name" | "phone" | "status"> & {
+  kind: DuplicateKind;
+};
+
+/** Non-cancelled riders in this race that look like the candidate, strongest reason first. */
+async function scanDuplicates(
+  sb: { from: (t: string) => unknown },
+  eventId: string,
+  candidate: DuplicateFields,
+): Promise<DuplicateMatch[]> {
+  type Q = {
+    select: (c: string) => {
+      eq: (c: string, v: string) => {
+        neq: (c: string, v: string) => {
+          range: (a: number, b: number) => Promise<{ data: unknown; error: { message: string } | null }>;
+        };
+      };
+    };
+  };
+  const matches: DuplicateMatch[] = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data: pageRows, error } = await (sb.from("event_registrations") as Q)
+      .select("id, reference_no, full_name, phone, nrc, uci_id, dob, status")
+      .eq("event_id", eventId)
+      .neq("status", "cancelled")
+      .range(from, from + PAGE - 1);
+    if (error) throw new Error(error.message);
+    const list = (pageRows ?? []) as DupRow[];
+    for (const r of list) {
+      const kind = classifyDuplicate(candidate, r);
+      if (kind) {
+        matches.push({ id: r.id, reference_no: r.reference_no, full_name: r.full_name, phone: r.phone, status: r.status, kind });
+      }
+    }
+    if (list.length < PAGE) break;
+  }
+  matches.sort((a, b) => DUPLICATE_PRIORITY.indexOf(a.kind) - DUPLICATE_PRIORITY.indexOf(b.kind));
+  return matches;
+}
+
 const DupInput = z.object({
   slug: z.string().min(1),
   phone: z.string().max(40).optional(),
   nrc: z.string().max(80).optional(),
+  uci_id: z.string().max(20).optional(),
+  full_name: z.string().max(120).optional(),
+  dob: z.string().max(10).optional(),
 });
 
-/** Non-cancelled riders in this race whose phone (last 8 digits) or NRC matches. */
+export type KnownRider = {
+  full_name: string | null;
+  dob: string | null;
+  nrc: string | null;
+  event_name: string | null;
+};
+
+/**
+ * Possible duplicates in this race (UCI, NRC, name + DOB, phone), plus the
+ * same UCI ID's most recent entry in another race the caller may manage.
+ */
 export const findEventDuplicates = createServerFn({ method: "POST" })
   .middleware([requireStaffOrOrganizer])
   .inputValidator((input: z.input<typeof DupInput>) => DupInput.parse(input))
@@ -411,30 +500,56 @@ export const findEventDuplicates = createServerFn({ method: "POST" })
       .maybeSingle<{ id: string }>();
     if (evErr) throw new Error(evErr.message);
     if (!ev) throw new Error("Event not found");
+    if (!canManageEvent(context.access, ev.id)) throw new Error(BI_NOT_ALLOWED);
 
-    const phone = (data.phone ?? "").trim();
-    const nrc = (data.nrc ?? "").trim();
-    if (!phone && !nrc) return [];
+    const candidate: DuplicateFields = {
+      uci_id: (data.uci_id ?? "").trim() || null,
+      nrc: (data.nrc ?? "").trim() || null,
+      full_name: (data.full_name ?? "").trim() || null,
+      dob: (data.dob ?? "").trim() || null,
+      phone: (data.phone ?? "").trim() || null,
+    };
+    const hasAny = candidate.uci_id || candidate.nrc || candidate.phone || (candidate.full_name && candidate.dob);
+    const matches = hasAny ? await scanDuplicates(context.supabase, ev.id, candidate) : [];
 
-    type Row = { id: string; reference_no: string | null; full_name: string | null; phone: string | null; nrc: string | null; status: string };
-    const matches: Row[] = [];
-    for (let from = 0; ; from += PAGE) {
-      const { data: pageRows, error } = await context.supabase
+    // Known rider: the same UCI ID in another race. Only records the caller is
+    // authorised for — staff see all races, an organizer only their own.
+    let known: KnownRider | null = null;
+    const uci = candidate.uci_id;
+    if (uci && isValidUci(uci)) {
+      let q = context.supabase
         .from("event_registrations")
-        .select("id, reference_no, full_name, phone, nrc, status")
-        .eq("event_id", ev.id)
-        .neq("status", "cancelled")
-        .range(from, from + PAGE - 1);
-      if (error) throw new Error(error.message);
-      for (const r of (pageRows ?? []) as unknown as Row[]) {
-        if ((phone && r.phone && phonesMatch(phone, r.phone)) || (nrc && r.nrc && nrcMatches(nrc, r.nrc))) {
-          matches.push(r);
-        }
+        .select("full_name, dob, nrc, event_id, created_at")
+        .eq("uci_id", uci)
+        .neq("event_id", ev.id);
+      if (context.access.kind === "organizer") q = q.in("event_id", context.access.eventIds);
+      const { data: others } = await q.order("created_at", { ascending: false }).limit(1);
+      const o = ((others ?? []) as unknown as Array<{
+        full_name: string | null;
+        dob: string | null;
+        nrc: string | null;
+        event_id: string;
+      }>)[0];
+      if (o) {
+        const { data: oe } = await context.supabase
+          .from("events")
+          .select("name_en, name_mm")
+          .eq("id", o.event_id)
+          .maybeSingle<{ name_en: string | null; name_mm: string | null }>();
+        known = { full_name: o.full_name, dob: o.dob, nrc: o.nrc, event_name: oe?.name_en ?? oe?.name_mm ?? null };
       }
-      if (!pageRows || pageRows.length < PAGE) break;
     }
-    return matches;
+    return { matches, known };
   });
+
+const phoneOpt = (label: string) =>
+  z
+    .string()
+    .trim()
+    .nullable()
+    .optional()
+    .transform((v) => (v ? v : null))
+    .refine((v) => !v || /^[0-9+\- ]{5,30}$/.test(v), `${label} may contain only digits, + and -`);
 
 const AddRiderInput = z.object({
   slug: z.string().min(1),
@@ -443,6 +558,13 @@ const AddRiderInput = z.object({
     .string()
     .trim()
     .regex(/^[0-9+\- ]{5,30}$/, "Phone may contain only digits, + and -"),
+  uci_id: z
+    .string()
+    .trim()
+    .nullable()
+    .optional()
+    .transform((v) => (v ? v : null))
+    .refine((v) => !v || isValidUci(v), "UCI ID must be exactly 11 digits"),
   nrc: opt(80),
   father_name: opt(120),
   dob: z
@@ -465,41 +587,50 @@ const AddRiderInput = z.object({
     .optional()
     .transform((v) => (v ? v : null)),
   emergency_contact_name: opt(120),
-  emergency_contact_phone: z
-    .string()
-    .trim()
-    .nullable()
-    .optional()
-    .transform((v) => (v ? v : null))
-    .refine((v) => !v || /^[0-9+\- ]{5,30}$/.test(v), "Emergency phone may contain only digits, + and -"),
+  emergency_contact_phone: phoneOpt("Emergency phone"),
   shirt_size: opt(20),
   waiverAccepted: z.boolean(),
+  guardian_name: opt(120),
+  guardian_relationship: opt(60),
+  guardian_phone: phoneOpt("Guardian phone"),
+  guardianConsent: z.boolean().optional(),
+  overrideReason: opt(300),
 });
 
 /**
- * Staff/organizer adds a rider after public registration closed. The insert
- * runs under the caller's session (RLS decides); the database sets
- * entry_source='staff', added_by, status='registered', bib_no=null and
- * reference_no — none of those are sent. waiver_accepted_at is stamped from
- * the server clock, never the browser's.
+ * Staff/organizer adds a rider. Order matters:
+ *  1. the caller must be allowed to manage this event (checked here, because
+ *     the database would otherwise file the row as a public registration);
+ *  2. duplicates are re-checked on the server (same UCI ID = refused; any
+ *     other match needs a reason, which is appended to the note);
+ *  3. a rider under 18 on race day needs guardian details and consent.
+ * The insert runs under the caller's own session, and the database sets
+ * entry_source, added_by, status, bib_no and reference_no. Consent and waiver
+ * times come from the server clock, each only when its box was ticked.
  */
 export const addEventRegistration = createServerFn({ method: "POST" })
   .middleware([requireStaffOrOrganizer])
   .inputValidator((input: z.input<typeof AddRiderInput>) => AddRiderInput.parse(input))
   .handler(async ({ data, context }) => {
-    const { data: ev, error: evErr } = await context.supabase
+    const { data: evRow, error: evErr } = await context.supabase
       .from("events")
-      .select("id, divisions, shirt_sizes, shirt_stock")
+      .select("*")
       .eq("slug", data.slug)
       .eq("published", true)
-      .maybeSingle<{
-        id: string;
-        divisions: { id: string }[] | null;
-        shirt_sizes: string[] | null;
-        shirt_stock: Record<string, number> | null;
-      }>();
+      .maybeSingle();
     if (evErr) throw new Error(evErr.message);
-    if (!ev) throw new Error("Event not found");
+    if (!evRow) throw new Error("Event not found");
+    const ev = evRow as unknown as {
+      id: string;
+      slug: string;
+      date: string | null;
+      divisions: { id: string }[] | null;
+      shirt_sizes: string[] | null;
+      shirt_stock: Record<string, number> | null;
+      guardian_consent_version?: string | null;
+    };
+
+    if (!canManageEvent(context.access, ev.id)) throw new Error(BI_NOT_ALLOWED);
 
     if (!(ev.divisions ?? []).some((d) => d.id === data.division)) {
       throw new Error("Class is not valid for this event");
@@ -509,6 +640,44 @@ export const addEventRegistration = createServerFn({ method: "POST" })
     }
     if (!data.waiverAccepted) {
       throw new Error("The waiver must be confirmed before adding a rider");
+    }
+
+    // Guardian: required for a rider under 18 on the event date.
+    const minor = isMinorOnRaceDay(data.dob, ev.date);
+    let consentVersion: string | null = null;
+    if (minor) {
+      const missing = missingGuardianFields(data);
+      if (missing.length > 0) {
+        throw new Error(`Rider is under 18 on race day — still needed: ${missing.join(", ")}.`);
+      }
+      consentVersion = guardianConsentVersion(ev);
+      if (!consentVersion) {
+        throw new Error(
+          "Guardian consent wording is not set up for this event yet, so a rider under 18 cannot be added. Ask MCF to set it.",
+        );
+      }
+    }
+
+    // Duplicates, re-checked on the server.
+    const dups = await scanDuplicates(context.supabase, ev.id, {
+      uci_id: data.uci_id,
+      nrc: data.nrc,
+      full_name: data.full_name,
+      dob: data.dob,
+      phone: data.phone,
+    });
+    const hard = dups.find((d) => isHardBlock(d.kind));
+    if (hard) {
+      throw new Error(
+        `UCI ID ${data.uci_id} is already registered in this event (${hard.reference_no ?? hard.full_name ?? "existing rider"}). Open the existing registration instead.`,
+      );
+    }
+    let note = data.note;
+    if (dups.length > 0) {
+      if (!data.overrideReason) {
+        throw new Error("Possible duplicate — a reason is required to add this rider anyway.");
+      }
+      note = appendOverrideNote(data.note, data.overrideReason);
     }
 
     // Sold-out jersey check: stock minus paid/confirmed riders of that size.
@@ -528,23 +697,34 @@ export const addEventRegistration = createServerFn({ method: "POST" })
       }
     }
 
-    const payload = {
+    const now = new Date().toISOString();
+    const payload: Record<string, string | null> = {
       event_id: ev.id,
       full_name: data.full_name,
       phone: data.phone,
+      uci_id: data.uci_id,
       nrc: data.nrc,
       father_name: data.father_name,
       dob: data.dob,
       address: data.address,
       division: data.division,
       team_club: data.team_club,
-      note: data.note,
+      note,
       blood_type: data.blood_type,
       emergency_contact_name: data.emergency_contact_name,
       emergency_contact_phone: data.emergency_contact_phone,
       shirt_size: data.shirt_size,
-      waiver_accepted_at: new Date().toISOString(),
+      waiver_accepted_at: now,
     };
+    if (minor) {
+      payload["guardian_name"] = data.guardian_name;
+      payload["guardian_relationship"] = data.guardian_relationship;
+      payload["guardian_phone"] = data.guardian_phone;
+      payload["guardian_consent_at"] = now;
+      payload["guardian_consent_version"] = consentVersion;
+    }
+    // context.supabase carries the caller's own session token, so the
+    // database sees auth.uid() and records the row as staff-added.
     const { data: row, error } = await (context.supabase
       .from("event_registrations") as unknown as {
       insert: (p: typeof payload) => {
@@ -557,9 +737,7 @@ export const addEventRegistration = createServerFn({ method: "POST" })
       .select("*")
       .single();
     if (error) {
-      if (error.message.toLowerCase().includes("row-level security")) {
-        throw new Error("Permission denied — only staff and this event's organizers can add riders.");
-      }
+      if (error.message.toLowerCase().includes("row-level security")) throw new Error(BI_NOT_ALLOWED);
       throw new Error(error.message);
     }
     const reg = row as unknown as EventRegistrationRow;

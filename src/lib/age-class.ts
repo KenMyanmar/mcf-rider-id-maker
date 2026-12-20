@@ -84,3 +84,25 @@ export function checkAgeClass(
   const suggestedId = SUGGESTABLE.find((id) => fits(AGE_RULES[id], a)) ?? null;
   return { age, mismatch: true, suggestedId };
 }
+
+/**
+ * Eligibility for a class, read from the event's own configuration first:
+ * a class with dob_earliest / dob_latest is checked against that birth-date
+ * window; otherwise the age range for the class id applies.
+ */
+export function checkDivisionAge(
+  division: { id: string; dob_earliest?: string | null; dob_latest?: string | null } | null | undefined,
+  divisionId: string | null | undefined,
+  dob: string | null | undefined,
+  eventDate: string | null | undefined,
+): AgeCheck {
+  if (division && (division.dob_earliest || division.dob_latest)) {
+    const age = ageOnDate(dob, eventDate);
+    const d = parts(dob) ? (dob as string).slice(0, 10) : null;
+    if (!d) return { age, mismatch: false, suggestedId: null };
+    const tooOld = !!division.dob_earliest && d < division.dob_earliest;
+    const tooYoung = !!division.dob_latest && d > division.dob_latest;
+    return { age, mismatch: tooOld || tooYoung, suggestedId: null };
+  }
+  return checkAgeClass(divisionId, dob, eventDate);
+}

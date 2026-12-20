@@ -74,6 +74,13 @@ export interface EventDivision {
   bib_end?: number | null;
   bib_start_2?: number | null;
   bib_end_2?: number | null;
+  /** Newer events name the first block bib_from / bib_to. */
+  bib_from?: number | null;
+  bib_to?: number | null;
+  /** Eligibility window set on the event's class (YYYY-MM-DD), when present. */
+  dob_earliest?: string | null;
+  dob_latest?: string | null;
+  gender?: string | null;
 }
 
 export interface EventRow {
@@ -85,6 +92,9 @@ export interface EventRow {
   divisions: EventDivision[] | null;
   shirt_sizes: string[] | null;
   shirt_stock?: Record<string, number> | null;
+  registration_open?: boolean | null;
+  registration_deadline?: string | null;
+  registration_closes_at?: string | null;
   max_participants: number | null;
   published: boolean;
 }
@@ -127,6 +137,12 @@ export interface EventRegistrationRow {
   waiver_accepted_at?: string | null;
   entry_source?: string | null;
   added_by?: string | null;
+  uci_id?: string | null;
+  guardian_name?: string | null;
+  guardian_relationship?: string | null;
+  guardian_phone?: string | null;
+  guardian_consent_at?: string | null;
+  guardian_consent_version?: string | null;
 }
 
 export const BLOOD_TYPES = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-", "unknown"] as const;

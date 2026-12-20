@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ageOnDate, ageYearsMonths, checkAgeClass, formatAge } from "./age-class";
+import { ageOnDate, ageYearsMonths, checkAgeClass, checkDivisionAge, formatAge } from "./age-class";
 
 const RACE = "2026-11-15";
 
@@ -73,5 +73,29 @@ describe("checkAgeClass", () => {
     expect(checkAgeClass("women", "2015-01-01", RACE).mismatch).toBe(false);
     expect(checkAgeClass("mystery", "2015-01-01", RACE).mismatch).toBe(false);
     expect(checkAgeClass("under_18", null, RACE).mismatch).toBe(false);
+  });
+});
+
+describe("checkDivisionAge (window from the event's class)", () => {
+  const u19 = { id: "u19_men", dob_earliest: "2008-01-01", dob_latest: "2011-12-20" };
+  const DEC = "2026-12-20";
+  it("inside the window is fine, edges included", () => {
+    expect(checkDivisionAge(u19, "u19_men", "2008-01-01", DEC).mismatch).toBe(false);
+    expect(checkDivisionAge(u19, "u19_men", "2011-12-20", DEC).mismatch).toBe(false);
+  });
+  it("born before the earliest date or after the latest date is a mismatch", () => {
+    expect(checkDivisionAge(u19, "u19_men", "2007-12-31", DEC).mismatch).toBe(true);
+    expect(checkDivisionAge(u19, "u19_men", "2011-12-21", DEC).mismatch).toBe(true);
+  });
+  it("only a latest date set: older riders are fine", () => {
+    const open = { id: "men_open", dob_earliest: null, dob_latest: "2007-12-31" };
+    expect(checkDivisionAge(open, "men_open", "1980-05-05", DEC).mismatch).toBe(false);
+    expect(checkDivisionAge(open, "men_open", "2008-01-01", DEC).mismatch).toBe(true);
+  });
+  it("a class without a window falls back to the class-id rule", () => {
+    expect(checkDivisionAge({ id: "under_18" }, "under_18", "2008-11-15", "2026-11-15").mismatch).toBe(true);
+  });
+  it("missing DOB gives no alert", () => {
+    expect(checkDivisionAge(u19, "u19_men", null, DEC).mismatch).toBe(false);
   });
 });

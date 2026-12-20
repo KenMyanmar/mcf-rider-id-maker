@@ -21,4 +21,18 @@ describe("bib blocks", () => {
   it("bibs outside the blocks are not counted", () => {
     expect(classBibUsage(women, [801, 802, 700, 851]).used).toBe(2);
   });
+  it("bib_from / bib_to works like bib_start / bib_end", () => {
+    const u19 = { bib_from: 300, bib_to: 499 };
+    expect(classCapacity(u19)).toBe(200);
+    expect(formatBibRange(u19)).toBe("300–499");
+    expect(bibInClass(u19, 300)).toBe(true);
+    expect(bibInClass(u19, 500)).toBe(false);
+    expect(classBibUsage(u19, [300, 301, 99]).left).toBe(198);
+  });
+  it("bib_from / bib_to can carry a second block too", () => {
+    expect(classCapacity({ bib_from: 1, bib_to: 99, bib_start_2: 500, bib_end_2: 509 })).toBe(109);
+  });
+  it("a class with no range has capacity 0", () => {
+    expect(classCapacity({})).toBe(0);
+  });
 });

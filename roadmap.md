@@ -11,3 +11,5 @@
 - [x] Removed silent 500-row cap on the on-screen list (paged main query)
 - [x] Two bib blocks per class; used = any race bib in class blocks
 - [x] Add rider flow: drawer, live age/duplicate/stock checks, staff traceability, over-cap amber line
+- [x] Add rider v2: mandatory server permission check, UCI ID (11 digits, same-event hard block), duplicate priorities + override reason in note, guardian section for under 18, bib_from/bib_to, deadline notice, class eligibility from event config
+- [ ] Live acceptance test by Win Yar on the January selection event (waiting: event not created yet; needs its guardian consent version)
